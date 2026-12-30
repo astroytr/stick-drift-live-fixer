@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DS4 live drift fix</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:20px;display:flex;gap:24px;align-items:flex-start}
+#main{flex:1;max-width:640px;min-width:0}
+#side{position:sticky;top:20px;flex:none;width:56vw;height:calc(100vh - 40px);display:flex;flex-direction:column;gap:16px}
+#big,#small{border-radius:18px;background:#2a2a2a;display:flex;align-items:center;justify-content:center;font-weight:800;text-align:center}
+#big{flex:3;font-size:64px}
+#small{flex:2;font-size:48px}
+#big.green{background:#1fc955;color:#000}
+#big.yellow{background:#ffd21f;color:#000}
+#big.red{background:#e5342b}
+#big.purple{background:#a03cff;box-shadow:0 0 30px #a03cff}
+#small.green{background:#1fc955;color:#000}
+#small.blue{background:#2f7bff;box-shadow:0 0 20px #2f7bff}
+button{padding:9px 14px;margin:4px 4px 4px 0;font-size:15px}
+canvas{background:#1c1c1c;border-radius:8px;margin-right:8px;width:45%;max-width:220px}
+#pad{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+#pad span{background:#2a2a2a;border-radius:6px;padding:8px 10px;min-width:28px;text-align:center}
+#pad span.on{background:#3d7bff}
+pre{background:#1c1c1c;padding:10px;border-radius:8px;white-space:pre-wrap}
+details{margin:12px 0}
+#state{font-size:20px;font-weight:700;margin:8px 0}
+dialog{background:#1c1c1c;color:#eee;border:1px solid #555;border-radius:12px;max-width:520px;max-height:85vh;padding:20px;line-height:1.5}
+dialog::backdrop{background:#000a}
+dialog i{display:inline-block;width:14px;height:14px;border-radius:4px;margin-right:8px;vertical-align:-2px}
+</style>
+</head>
+<body>
+<div id="main">
+<h3>DS4 live drift fix</h3>
+<p>USB cable only. Fixes are temporary: resetting the controller undoes them.</p>
+<button id="connect">Connect</button>
+<button id="now" disabled>Recalibrate now</button>
+<button id="snd">Test beep</button>
+<button id="copy">Copy log</button>
+<button id="infoBtn">Info</button>
+<p><b>L1 + R1</b>: calibrates instantly, using the sticks' current position as center.</p>
+<p><b>Gyro</b>: tip the front of the controller down and bring it back to calibrate.</p>
+<p id="mute" style="color:#fc3" hidden>Sound is off: click anywhere on this page once.</p>
+<div id="state">Not connected</div>
+
+<div><canvas id="c0" width="220" height="220"></canvas><canvas id="c1" width="220" height="220"></canvas></div>
+<div id="pad"></div>
+<pre id="live">Not connected.</pre>
+<pre id="log"></pre>
+
+<details><summary>Stick drift: causes and hardware fix</summary>
+<ul>
+<li><b>Main cause:</b> worn potentiometer tracks. Others: dirt, moisture, a tired or damaged spring, drops.</li>
+<li><b>Calibration helps:</b> a steady off-center rest point.</li>
+<li><b>Calibration does not help:</b> a jumping value, looseness, or a worn spot. High "Jitter" here points to this.</li>
+<li><b>Game deadzone:</b> raise only the drifting stick, 1% at a time, until movement stops.</li>
+<li><b>Cleaning</b> (contact cleaner, unplugged, let dry): usually temporary.</li>
+<li><b>Lasting fix:</b> replace the stick module, ideally Hall effect or TMR (check DS4 board compatibility). Needs soldering. Then calibrate center and range at dualshock-tools.github.io.</li>
+</ul>
+</details>
+
+</div>
+<dialog id="info">
+<h3>How to use</h3>
+<ol>
+<li>Connect the controller to the PS4.</li>
+<li>Connect the controller to the computer with a USB cable.</li>
+<li>Open this page in Chrome, click <b>Connect</b> and pick the controller.</li>
+<li>Click anywhere on the page once to turn on sound.</li>
+<li>When a stick drifts, let go of both sticks, then press <b>L1 + R1</b> or tip the front of the controller down and back.</li>
+</ol>
+<h3>Colours</h3>
+<p><i style="background:#ffd21f"></i>Yellow: calibrating<br>
+<i style="background:#a03cff"></i>Purple: gyro calibration started<br>
+<i style="background:#1fc955"></i>Green: done<br>
+<i style="background:#e5342b"></i>Red: failed or unplugged<br>
+<i style="background:#2f7bff"></i>Blue (small box): auto calibration</p>
+<h3>Tips</h3>
+<ul>
+<li><b>Reset:</b> use a pin to hold the button in the small hole on the back of the DualShock 4 (near L2) for 5 seconds, then connect it again.</li>
+<li>Resetting removes the temporary calibration.</li>
+<li>Both sticks are calibrated together, so don't hold either one while calibrating.</li>
+</ul>
+<form method="dialog"><button>Close</button></form>
+</dialog>
+<div id="side"><div id="big">READY</div><div id="small">AUTO</div></div>
+<script>
+const $ = id => document.getElementById(id);
+// Timers in a worker are not slowed down when the game covers the browser
+let sleep = ms => new Promise(r => setTimeout(r, ms));
+try {
+  const w = new Worker(URL.createObjectURL(new Blob(['onmessage=e=>setTimeout(()=>postMessage(e.data[0]),e.data[1])'])));
+  const waiting = new Map(); let seq = 0;
+  w.onmessage = e => { waiting.get(e.data)?.(); waiting.delete(e.data); };
+  sleep = ms => new Promise(r => { waiting.set(++seq, r); w.postMessage([seq, ms]); });
+} catch (e) {}
+
+const SAMPLES = 4, GAP = 8, JITTER = 10;
+const MIN_DRIFT = 4;
+const WANDER = 3;
+const STAY = 3000, FIGHT_MS = 4000, BUTTON_MS = 1500, ATTEMPTS = 3;
+const AUTO_MIN = 10;       // automatic leaves smaller offsets alone (use the game deadzone)
+const JUMP_MIN = 15;       // a jumping stick must average at least this far off
+const JUMP_GAP = 3000;     // between automatic fixes of a jumping stick
+const FORCED_SAMPLES = 8; // spread across the jumps so the controller sees all the values
+const FORCED_LIMIT = 110;  // automatic on a jumping stick: furthest typical value it will use as center
+const BIG_JUMP = 40;       // a jump this far off could be a flick...
+const BIG_HOLD = 1500;     // ...so automatic waits until it has kept jumping this long
+// safety limits
+const STEADY = 8;          // most a resting stick may wobble
+const AUTO_STILL = 1000;   // automatic: sticks must be steady this long
+const AUTO_LIMIT = 25;     // automatic never fixes more than this
+const FIX_LIMIT = 75;      // inner ring drawn on the stick view
+const AFTER_PUSH = 2000;   // no automatic this long after you steer
+const AUTO_GAP = 9000;    // between automatic fixes
+
+let dev = null, sticks = null, buttons = [8, 0, 0, 0, 0], before = null;
+let history = [], busy = false, moved = false, lastOther = -1e9, bigId = 0, smallId = 0;
+let held = false, lastCal = 0, lastReport = 0, noise = 0;
+let checked = 0;
+let autoOffUntil = 0, lastPush = -1e9, jumpSince = null;
+// where a healthy reading should now rest, after calibrating on jumping values (null = center)
+let rebound = null;
+
+const diag = [];
+let why = '', lastAutoFix = -1e9, fixNo = 0;
+// stick positions over the last 1.5 s, one every 100 ms: leftX,leftY/rightX,rightY
+const trace = () => history.filter(x => lastReport - x.t <= 1500)
+  .reduce((a, x) => (!a.length || x.t - a[a.length - 1].t >= 100 ? [...a, x] : a), [])
+  .map(x => x.s[0] + ',' + x.s[1] + '/' + x.s[2] + ',' + x.s[3]).join(' ');
+const ago = t => t < 0 ? 'never' : Math.round(performance.now() - t) + 'ms';
+const D = m => { diag.push(new Date().toLocaleTimeString() + ' ' + m); if (diag.length > 4000) diag.shift(); };
+const log = m => { D(m); $('log').textContent = (new Date().toLocaleTimeString() + '  ' + m + '\n' + $('log').textContent).slice(0, 1500); };
+const state = m => $('state').textContent = m;
+
+let audio;
+try { audio = new AudioContext(); } catch (e) {}
+const soundHint = () => $('mute').hidden = !audio || audio.state === 'running';
+if (audio) audio.onstatechange = soundHint;
+soundHint();
+
+async function beep(freq, ms = 180) {
+  if (!audio) return;
+  if (audio.state !== 'running') {
+    audio.resume();
+    await sleep(50);
+    if (audio.state !== 'running') { soundHint(); return D('beep blocked: audio ' + audio.state); }
+  }
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = 'square'; o.frequency.value = freq; g.gain.value = 0.3;
+  o.connect(g).connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + ms / 1000);
+}
+
+const hat = (...v) => () => v.includes(buttons[0] & 15);
+const bit = (byte, mask) => () => (buttons[byte] & mask) !== 0;
+const BUTTONS = [
+  ['↑', hat(7, 0, 1)], ['↓', hat(3, 4, 5)], ['←', hat(5, 6, 7)], ['→', hat(1, 2, 3)],
+  ['✕', bit(0, 0x20)], ['○', bit(0, 0x40)], ['□', bit(0, 0x10)], ['△', bit(0, 0x80)],
+  ['L1', bit(1, 0x01)], ['R1', bit(1, 0x02)], ['L2', bit(1, 0x04)], ['R2', bit(1, 0x08)],
+  ['L3', bit(1, 0x40)], ['R3', bit(1, 0x80)], ['Share', bit(1, 0x10)], ['Options', bit(1, 0x20)],
+  ['PS', bit(2, 0x01)], ['Pad', bit(2, 0x02)]
+];
+for (const [name] of BUTTONS) $('pad').appendChild(document.createElement('span')).textContent = name;
+
+function draw() {
+  BUTTONS.forEach(([, pressed], i) => $('pad').children[i].className = pressed() ? 'on' : '');
+  [0, 1].forEach(n => {
+    const g = $('c' + n).getContext('2d'), c = 110, k = 100 / 128;
+    const at = (x, y) => [c + (x - 128) * k, c + (y - 128) * k];
+    const circle = (p, r) => { g.beginPath(); g.arc(p[0], p[1], r, 0, 7); };
+    g.clearRect(0, 0, 220, 220);
+    g.lineWidth = 1; g.strokeStyle = '#555';
+    circle([c, c], 100); g.stroke();
+    circle([c, c], FIX_LIMIT * k); g.stroke();
+    if (before) { g.lineWidth = 2; g.strokeStyle = '#f55'; circle(at(before[n * 2], before[n * 2 + 1]), 7); g.stroke(); }
+    if (sticks) { g.fillStyle = '#5f5'; circle(at(sticks[n * 2], sticks[n * 2 + 1]), 6); g.fill(); }
+  });
+}
+
+function send(id, data) {
+  const report = dev.collections[0].featureReports.find(r => r.reportId === id);
+  const out = new Uint8Array(report?.items?.[0]?.reportCount || data.length);
+  out.set(data.slice(0, out.length));
+  return dev.sendFeatureReport(id, out);
+}
+
+// poll until the controller answers, instead of always waiting a fixed time
+async function expect(st, result) {
+  const end = performance.now() + 60;
+  for (;;) {
+    const a = (await dev.receiveFeatureReport(0x91)).getUint32(0, false);
+    const b = (await dev.receiveFeatureReport(0x92)).getUint32(0, false);
+    if (a === st && b === result) return;
+    if (performance.now() > end) throw new Error('controller replied ' + a.toString(16) + ' / ' + b.toString(16));
+    await sleep(5);
+  }
+}
+
+// big square: green and red fade after a moment, yellow stays until there is a result
+function big(colour, text) {
+  const id = ++bigId;
+  $('big').className = colour; $('big').textContent = text;
+  if (colour === 'green' || colour === 'red' || colour === 'purple') sleep(2000).then(() => { if (id === bigId) big('', 'READY'); });
+}
+function autoBox(on, ok) {
+  const id = ++smallId;
+  if (on) $('small').className = 'blue';
+  else { $('small').className = ok ? 'green' : ''; sleep(1500).then(() => { if (id === smallId) $('small').className = ''; }); }
+}
+
+// the position a stick reported most often, and how large a share sat there
+function mode(list, i) {
+  const count = new Map();
+  for (const x of list) { const k = x.s[i] * 256 + x.s[i + 1]; count.set(k, (count.get(k) || 0) + 1); }
+  const spots = [...count].map(([k, c]) => [k >> 8, k & 255, c]);
+  let best = [128, 128], top = 0;
+  for (const [x, y] of spots) {
+    const hits = spots.reduce((t, q) => Math.abs(q[0] - x) <= 3 && Math.abs(q[1] - y) <= 3 ? t + q[2] : t, 0);
+    if (hits > top) { top = hits; best = [x, y]; }
+  }
+  return {spot: best, share: top / list.length};
+}
+const commonSpot = () => {
+  const h = history.filter(x => lastReport - x.t <= 200);
+  return h.length ? [0, 2].flatMap(i => mode(h, i).spot) : sticks;
+};
+
+const near = (spot, limit) => sticks.every((v, i) => Math.abs(v - spot[i]) <= limit);
+async function waitFor(spot) {
+  const end = performance.now() + 30;
+  while (performance.now() < end && !near(spot, 2)) await sleep(4);
+}
+
+// true only if the controller confirms calibration is NOT permanent
+async function isTemporary() {
+  await send(0x08, [0xff, 0, 12]);
+  return (await dev.receiveFeatureReport(0x11)).getUint8(1) === 1;
+}
+
+async function calibrate(auto = false, forced = null) {
+  if (busy || !dev || !sticks) return;
+  busy = true; moved = false;
+  const t0 = performance.now();
+  before = sticks;
+  const gyro = why === 'gyro flick';
+  const spot = forced ?? commonSpot();
+  noise = jitter(300);
+  if (auto) autoBox(true); else big(gyro ? 'purple' : 'yellow', 'CALIBRATING');
+  state('Calibrating...');
+  const no = ++fixNo;
+  D('#' + no + ' ' + (auto ? 'auto ' : 'button ') + 'start | sticks=' + sticks + ' jitter=' + noise + ' spot=' + spot +
+    ' why=' + why + ' lastOtherButton=' + ago(lastOther) + ' lastPush=' + ago(lastPush));
+  D('#' + no + ' before: ' + trace());
+  why = '';
+  if (auto) lastAutoFix = performance.now();
+  let ok = false;
+  for (let attempt = 1; attempt <= ATTEMPTS && !ok && dev; attempt++) {
+    try {
+      moved = false;
+      if (!await isTemporary()) {
+        await send(0xa0, [10, 1, 0]); // lock storage
+        if (!await isTemporary()) throw new Error('could not confirm temporary mode, not calibrating');
+      }
+      await send(0x90, [1, 1, 1]); await sleep(GAP);
+      await expect(0x91010101, 0x920101ff);
+      for (let i = 0; i < (auto && forced ? FORCED_SAMPLES : SAMPLES); i++) {
+        if (!forced) await waitFor(spot);
+        await send(0x90, [3, 1, 1]);
+        if (!near(spot, noise > JITTER ? 30 : 10)) moved = true;
+        await sleep(GAP);
+        await expect(0x91010101, 0x920101ff);
+      }
+      await send(0x90, [2, 1, 1]); await sleep(GAP);
+      await expect(0x91010102, 0x92010101);
+      ok = true;
+    } catch (e) {
+      log('Attempt ' + attempt + ' failed: ' + e.message);
+      try { await send(0x90, [2, 1, 1]); } catch (x) {} // close the session
+      await sleep(20);
+    }
+  }
+  if (auto) autoBox(false, ok);
+  history = [];
+  if (ok) sleep(500).then(() => D('#' + no + ' 0.5s after: sticks=' + sticks + ' (128 = center)'));
+  if (ok && (auto || forced || rebound)) {
+    rebound = (rebound ?? [128, 128, 128, 128]).map((v, i) => Math.max(0, Math.min(255, v - (spot[i] - 128))));
+    if ([0, 1].every(n => offset(rebound, n) <= 8)) rebound = null;
+    D('#' + no + ' expected healthy rest: ' + (rebound ?? 'center'));
+  }
+  lastCal = performance.now();
+  busy = false;
+  if (!ok) { state('Failed'); big('red', 'FAILED'); return beep(200, 300); }
+  const took = Math.round(lastCal - t0) + ' ms';
+  if (forced) {
+    // keep purple up for at least 200 ms so the flash is visible, then green
+    const id = bigId;
+    if (gyro) sleep(Math.max(0, 200 - (lastCal - t0))).then(() => { if (id === bigId) big('green', 'FIXED'); });
+    else big('green', 'FIXED');
+    log('Calibrated in ' + took + ', sticks averaged ' + spot + '.'); state('Fixed (' + took + ')');
+    beep(1200);
+  } else if (moved) {
+    log('Stick kept moving (' + took + ').'); state('Not fixed');
+    big('red', 'FAILING'); beep(200, 300);
+  } else {
+    big('green', 'FIXED');
+    log('Calibrated in ' + took + '.'); state('Fixed (' + took + ')');
+    beep(1200);
+  }
+}
+
+// L1+R1 or the page button: calibrate at once, no waiting and no limits
+function fixNow() {
+  if (busy || !dev || !sticks) return;
+  const h = history.filter(x => lastReport - x.t <= 150);
+  const list = h.length ? h : [{s: sticks}];
+  calibrate(false, [0, 1, 2, 3].map(i => Math.round(list.reduce((t, x) => t + x.s[i], 0) / list.length)));
+}
+
+const offset = (p, n) => Math.hypot(p[n * 2] - 128, p[n * 2 + 1] - 128);
+
+// resting position over the last ms, or null if the sticks are being used
+function still(ms) {
+  const now = lastReport;
+  if (!history.length || now - history[0].t < ms) return null;
+  const h = history.filter(x => now - x.t <= ms);
+  if (h.length < 6) return null;
+  const mid = [0, 1, 2, 3].map(i => h.map(x => x.s[i]).sort((a, b) => a - b)[h.length >> 1]);
+  const spread = h.map(x => Math.max(...x.s.map((v, i) => Math.abs(v - mid[i])))).sort((a, b) => a - b);
+  noise = spread[Math.floor(spread.length * 0.9)];
+  const half = h.length >> 1;
+  const avg = (list, i) => list.reduce((t, x) => t + x.s[i], 0) / list.length;
+  const wander = Math.max(...[0, 1, 2, 3].map(i => Math.abs(avg(h.slice(0, half), i) - avg(h.slice(half), i))));
+  return noise <= JITTER && wander <= WANDER ? mid : null;
+}
+
+// how far the sticks jump around their middle value over the last ms
+function jitter(ms) {
+  const h = history.filter(x => lastReport - x.t <= ms);
+  if (h.length < 6) return noise;
+  const mid = [0, 1, 2, 3].map(i => h.map(x => x.s[i]).sort((a, b) => a - b)[h.length >> 1]);
+  const spread = h.map(x => Math.max(...x.s.map((v, i) => Math.abs(v - mid[i])))).sort((a, b) => a - b);
+  return spread[Math.floor(spread.length * 0.9)];
+}
+
+function calm(ms) {
+  if (!history.length || lastReport - history[0].t < ms - 10) return null;
+  const h = history.filter(x => lastReport - x.t <= ms);
+  if (h.length < 12) return null;
+  const mid = [0, 1, 2, 3].map(i => h.map(x => x.s[i]).sort((a, b) => a - b)[h.length >> 1]);
+  const wild = h.filter(x => x.s.some((v, i) => Math.abs(v - mid[i]) > STEADY)).length;
+  return wild <= h.length * 0.02 ? mid : null;
+}
+
+// fast back-and-forth: 4+ direction changes of big steps within 300 ms. Only logged, never acted on
+let lastFlicker = -1e9;
+function captureFlicker(now) {
+  if (now - lastFlicker < 10000) return;
+  const h = history.filter(x => now - x.t <= 300);
+  const axis = [0, 1, 2, 3].find(i => {
+    let dir = 0, turns = 0;
+    for (let k = 1; k < h.length; k++) {
+      const step = h[k].s[i] - h[k - 1].s[i];
+      if (Math.abs(step) < 12) continue;
+      if (dir && Math.sign(step) !== dir) turns++;
+      dir = Math.sign(step);
+    }
+    return turns >= 4;
+  });
+  if (axis === undefined) return;
+  lastFlicker = now;
+  D('flicker ' + ['left x', 'left y', 'right x', 'right y'][axis] + ' raw (ms:value): ' +
+    h.map(x => Math.round(x.t - h[0].t) + ':' + x.s[axis]).join(' '));
+}
+
+// jumping with hands off: fast back-and-forth for two windows in a row, everything else resting.
+// Returns the average reading, or null
+const turns = (h, i) => {
+  let dir = 0, n = 0;
+  for (let k = 1; k < h.length; k++) {
+    const step = h[k].s[i] - h[k - 1].s[i];
+    if (Math.abs(step) < 12) continue;
+    if (dir && Math.sign(step) !== dir) n++;
+    dir = Math.sign(step);
+  }
+  return n;
+};
+function jumping() {
+  if (!history.length || lastReport - history[0].t < 600) return null;
+  const h = history.filter(x => lastReport - x.t <= 600);
+  const older = h.filter(x => lastReport - x.t > 300), newer = h.filter(x => lastReport - x.t <= 300);
+  const jumps = [0, 1, 2, 3].map(i => turns(older, i) >= 4 && turns(newer, i) >= 4);
+  if (!jumps.some(Boolean)) return null;
+  // a reading at the edge means you are pushing; a steady axis off center means a thumb
+  if (h.some(x => x.s.some((v, i) => v < 10 || v > 245 || (!jumps[i] && Math.abs(v - 128) > 6)))) return null;
+  return [0, 1, 2, 3].map(i => Math.round(h.reduce((t, x) => t + x.s[i], 0) / h.length));
+}
+
+const triggerDown = () => (buttons[1] & 0x03) === 0x03;
+
+// gyro gesture: tip the front of the controller down, then bring it back
+const G_RATE = 40, G_DOWN = 15, G_UP = 10, G_TIME = 1200; // deg/s, degrees, degrees, ms
+let gDown = 0, gUp = 0, gStart = 0, gLast = 0;
+function flick(raw, now) {
+  const dt = Math.min(20, now - gLast) / 1000, rate = raw / 16.4; // raw to deg/s, negative = front going down
+  gLast = now;
+  if (gStart && now - gStart > G_TIME) gStart = gDown = gUp = 0;
+  if (rate < -G_RATE && !gUp) { gStart ||= now; gDown -= rate * dt; }
+  else if (rate > G_RATE && gDown >= G_DOWN && (gUp += rate * dt) >= G_UP) { gStart = gDown = gUp = 0; return true; }
+  return false;
+}
+
+function onReport(e) {
+  if (e.reportId !== 1) return;
+  const now = performance.now();
+  lastReport = now;
+  sticks = [0, 1, 2, 3].map(i => e.data.getUint8(i));
+  buttons = [4, 5, 6, 7, 8].map(i => e.data.getUint8(i));
+
+  history.push({t: now, s: sticks});
+  const keep = STAY;
+  while (history.length > 1 && now - history[1].t >= keep) history.shift();
+
+  // any button other than L1 and R1: you are playing, not asking for a fix
+  const other = (buttons[0] & 15) !== 8 || (buttons[0] & 0xf0) !== 0 || (buttons[1] & 0xfc) !== 0 || (buttons[2] & 3) !== 0;
+  if (other) lastOther = now;
+  // fighting or building (L1, R1, L2, R2): automatic stays off for a while after the last press
+  const fight = (buttons[1] & 0x0f) !== 0 || buttons[3] > 10 || buttons[4] > 10;
+  if (fight) autoOffUntil = Math.max(autoOffUntil, now + FIGHT_MS);
+  else if (other) autoOffUntil = Math.max(autoOffUntil, now + BUTTON_MS);
+
+  captureFlicker(now);
+  const down = triggerDown();
+  if (down && !held && !busy) {
+    beep(600, 50);
+    if (now - lastAutoFix < 8000) D('USER REDID an auto fix after ' + ago(lastAutoFix));
+    why = 'L1+R1';
+    fixNow();
+  }
+  held = down;
+  // pitch gyro: bytes 12-13
+  if (e.data.byteLength >= 14 && flick(e.data.getInt16(12, true), now) && !busy && now - lastCal > 600) {
+    beep(600, 50);
+    why = 'gyro flick';
+    fixNow();
+  }
+  if (busy) return;
+
+  // Automatic is deliberately slow and only handles small drift:
+  // a wrong fix during a match is far worse than a late one
+  // sticks came to rest exactly where they would if the last fix was wrong
+  // (your thumb let go, or a jumping contact recovered): undo it at once
+  if (rebound && now - lastCal > 800 && now - lastOther > 500) {
+    const r = calm(400);
+    const gap = n => Math.hypot(r[n * 2] - rebound[n * 2], r[n * 2 + 1] - rebound[n * 2 + 1]);
+    const tol = n => Math.max(6, Math.min(18, offset(rebound, n) * 0.4));
+    const hit = n => offset(rebound, n) > 8 && offset(r, n) > 8 && gap(n) <= tol(n);
+    if (r && [0, 1].every(n => offset(r, n) <= AUTO_MIN || hit(n)) && [0, 1].some(hit)) {
+      why = 'undo, stick rests where expected'; return calibrate(true);
+    }
+  }
+  if (now >= autoOffUntil && now - lastCal > JUMP_GAP && now - checked >= 50) {
+    const avg = jumping();
+    if (!avg) jumpSince = null; else jumpSince ??= now;
+    const big1 = avg && [0, 1].some(n => offset(avg, n) > BIG_JUMP);
+    if (avg && (!big1 || now - jumpSince >= BIG_HOLD) && [0, 1].every(n => offset(avg, n) <= FORCED_LIMIT) && [0, 1].some(n => offset(avg, n) > JUMP_MIN)) {
+      jumpSince = null;
+      why = 'jumping'; checked = now; return calibrate(true, avg);
+    }
+  }
+  if ([0, 1].some(n => offset(sticks, n) > 45)) lastPush = now;
+  if (now < autoOffUntil || now - lastPush < AFTER_PUSH) return;
+  if (now - lastCal < AUTO_GAP || now - checked < 50) return;
+  checked = now;
+  const p = calm(AUTO_STILL);
+  if (!p) return;
+  const far = Math.max(offset(p, 0), offset(p, 1));
+  if (far <= AUTO_MIN || far > AUTO_LIMIT) return;
+  why = 'steady ' + far.toFixed(0) + ' off';
+  calibrate(true);
+}
+
+async function use(d) {
+  if (!d.opened) await d.open();
+  dev?.removeEventListener('inputreport', onReport);
+  dev = d; lastCal = 0; lastPush = -1e9; rebound = null; sticks = null; history = [];
+  d.addEventListener('inputreport', onReport);
+  $('now').disabled = false;
+  log('Connected.'); state('Ready');
+}
+const isDS4 = d => d.vendorId === 0x054c && [0x05c4, 0x09cc].includes(d.productId);
+
+// sound needs one click on the page
+addEventListener('pointerdown', () => audio?.resume().then(soundHint));
+$('infoBtn').onclick = () => $('info').showModal();
+$('snd').onclick = () => beep(1200, 400);
+
+$('connect').onclick = async () => {
+  if (!navigator.hid) return log('Use Chrome or Edge on a computer.');
+  try {
+    const [d] = await navigator.hid.requestDevice({filters: [
+      {vendorId: 0x054c, productId: 0x05c4}, {vendorId: 0x054c, productId: 0x09cc}]});
+    if (d) await use(d);
+  } catch (e) { log('Connect failed: ' + e.message); }
+};
+
+// reconnect by itself to a controller allowed before
+if (navigator.hid) {
+  navigator.hid.getDevices().then(list => { const d = list.find(isDS4); if (d) use(d).catch(e => log('Connect failed: ' + e.message)); });
+  navigator.hid.addEventListener('connect', e => { if (isDS4(e.device)) use(e.device).catch(err => log('Connect failed: ' + err.message)); });
+}
+
+$('now').onclick = () => { why = 'page button'; fixNow(); };
+
+if (navigator.hid) navigator.hid.addEventListener('disconnect', e => {
+  if (e.device !== dev) return;
+  dev = null; sticks = null; buttons = [8, 0, 0, 0, 0];
+  $('now').disabled = true;
+  log('Disconnected.'); state('Not connected'); big('red', 'UNPLUGGED'); beep(200, 300);
+});
+
+(function frame() { draw(); requestAnimationFrame(frame); })();
+
+$('copy').onclick = async () => {
+  const text = ['fixes=' + fixNo, ...diag].join('\n');
+  try { await navigator.clipboard.writeText(text); log('Log copied.'); }
+  catch (e) {
+    const box = document.body.appendChild(document.createElement('textarea'));
+    box.value = text; box.rows = 10; box.style.width = '100%'; box.select();
+  }
+};
+
+setInterval(() => {
+  if (!dev) return $('live').textContent = 'Not connected.';
+  if (!sticks || performance.now() - lastReport > 1000)
+    return $('live').textContent = 'No stick data. Check the USB cable.';
+  $('live').textContent = `Left  ${sticks[0]}, ${sticks[1]}  off ${offset(sticks, 0).toFixed(0)}\n` +
+    `Right ${sticks[2]}, ${sticks[3]}  off ${offset(sticks, 1).toFixed(0)}\nJitter: ${jitter(500)}`;
+}, 200);
+</script>
+</body>
+</html>
