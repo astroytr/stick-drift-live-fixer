@@ -12,7 +12,7 @@ A small personal project I made to deal with stick drift on my DS4 controller, i
 4. Follow the on-screen controls.
 
 ## Please note
-It helped with my controller, but it may not work for every one, especially if the sticks are badly worn or damaged.
+It helped with my controller, but it may not work for every one, especially if the sticks are badly worn or damaged.((It can surely make things better if your game was totally unplayable before.))
 
 ## Contributing
 Improvements, bug reports and ideas are welcome. Open an issue, or fork the repository and send a pull request.
